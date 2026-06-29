@@ -18,6 +18,8 @@ package dream
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,7 +31,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cloudwego/eino/adk"
+	adkfs "github.com/cloudwego/eino/adk/filesystem"
 	"github.com/cloudwego/eino/adk/middlewares/automemory"
+	ainternal "github.com/cloudwego/eino/adk/middlewares/automemory/internal"
 	adksession "github.com/cloudwego/eino/adk/session"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -117,6 +121,27 @@ func (m *mainAgentModel) WithTools([]*schema.ToolInfo) (model.ToolCallingChatMod
 	return m, nil
 }
 
+// failingDreamModel always returns an error from Generate, simulating a dream
+// run that fails before it can consolidate anything.
+type failingDreamModel struct {
+	calls int32
+}
+
+func (m *failingDreamModel) Generate(context.Context, []*schema.Message, ...model.Option) (*schema.Message, error) {
+	atomic.AddInt32(&m.calls, 1)
+	return nil, errDreamModel
+}
+
+func (m *failingDreamModel) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	return nil, errDreamModel
+}
+
+func (m *failingDreamModel) WithTools([]*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	return m, nil
+}
+
+var errDreamModel = fmt.Errorf("dream model failure")
+
 func drainIterator(t *testing.T, iter *adk.AsyncIterator[*adk.AgentEvent]) []*adk.AgentEvent {
 	t.Helper()
 	var out []*adk.AgentEvent
@@ -142,12 +167,23 @@ func (s *countingSessionStore) LoadEvents(ctx context.Context, sessionID string,
 	return s.SessionEventStore.LoadEvents(ctx, sessionID, req)
 }
 
-type nilStateStore struct {
-	Store
-}
-
-func (s *nilStateStore) GetScheduleState(context.Context, string) (*ScheduleState, error) {
-	return nil, nil
+// newMiddlewareConfig builds a MiddlewareConfig wired for inline, low-threshold runs
+// so tests trigger immediately. It keeps a separate staging dir so the input memory
+// directory is never written during a run.
+func newMiddlewareConfig(t *testing.T, dir string, backend automemory.Backend, m model.BaseModel[*schema.Message], store KVStore) *MiddlewareConfig[*schema.Message] {
+	t.Helper()
+	cfg := &MiddlewareConfig[*schema.Message]{
+		MinInterval:       time.Hour,
+		MinTouchedSession: 1,
+		ScanInterval:      time.Minute,
+		RunInline:         true,
+	}
+	cfg.MemoryDirectory = dir
+	cfg.StagingDirectory = t.TempDir()
+	cfg.MemoryBackend = backend
+	cfg.Model = m
+	cfg.Store = store
+	return cfg
 }
 
 func TestBuildConsolidationPrompt_OmitsSessionSearchSectionWhenProviderMissing(t *testing.T) {
@@ -170,29 +206,27 @@ func TestBuildConsolidationPrompt_Chinese(t *testing.T) {
 
 func TestNew_DoesNotMutateConfig(t *testing.T) {
 	ctx := context.Background()
-	cfg := &Config[*schema.Message]{
-		MemoryDirectory: "/mem",
-		MemoryBackend:   automemory.NewInMemoryBackend(),
-		Model:           &dreamModel{},
-		SessionStore:    adksession.NewInMemoryStore[*schema.Message](nil),
-		Schedule:        &ScheduleConfig{},
-	}
+	cfg := &MiddlewareConfig[*schema.Message]{}
+	cfg.MemoryDirectory = "/mem"
+	cfg.MemoryBackend = automemory.NewInMemoryBackend()
+	cfg.Model = &dreamModel{}
+	cfg.SessionStore = adksession.NewInMemoryStore[*schema.Message](nil)
 
 	_, err := New(ctx, cfg)
 	require.NoError(t, err)
 	require.Empty(t, cfg.SessionID)
-	require.Zero(t, cfg.Schedule.MinInterval)
-	require.Zero(t, cfg.Schedule.MinTouchedSession)
-	require.Zero(t, cfg.Schedule.ScanInterval)
-	require.Zero(t, cfg.Schedule.LockTTL)
-	require.Nil(t, cfg.Schedule.Store)
+	require.Zero(t, cfg.MinInterval)
+	require.Zero(t, cfg.MinTouchedSession)
+	require.Zero(t, cfg.ScanInterval)
+	require.Zero(t, cfg.LockTTL)
+	require.Nil(t, cfg.Store)
 }
 
 func TestMiddleware_AfterAgent_RunInlineWithSessionStore(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte("- [Existing](existing.md) - old"), 0o644))
-	store := NewLocalStore()
+	store := NewLocalKVStore()
 	model := &dreamModel{}
 	eventStore := &countingSessionStore{SessionEventStore: adksession.NewInMemoryStore[*schema.Message](nil)}
 	err := eventStore.AppendEvents(ctx, "session-a", []*adk.SessionEvent[*schema.Message]{{
@@ -201,26 +235,16 @@ func TestMiddleware_AfterAgent_RunInlineWithSessionStore(t *testing.T) {
 		Message: schema.AssistantMessage("build failure: missing dependency", nil),
 	}})
 	require.NoError(t, err)
-	mw, err := New(ctx, &Config[*schema.Message]{
-		MemoryDirectory: tmp,
-		MemoryBackend:   automemory.NewLocalBackend(),
-		Model:           model,
-		SessionStore:    eventStore,
-		Schedule: &ScheduleConfig{
-			RunInline:         true,
-			Store:             store,
-			MinInterval:       time.Hour,
-			MinTouchedSession: 1,
-			ScanInterval:      time.Minute,
-		},
-	})
+	cfg := newMiddlewareConfig(t, tmp, automemory.NewLocalBackend(), model, store)
+	cfg.SessionStore = eventStore
+	mw, err := New(ctx, cfg)
 	require.NoError(t, err)
 	impl, ok := mw.(*middleware[*schema.Message])
 	require.True(t, ok)
 	now := time.Now()
 	impl.now = func() time.Time { return now }
-	require.NoError(t, store.SetScheduleState(ctx, tmp, &ScheduleState{LastConsolidatedAt: now.Add(-2 * time.Hour), NextCheckAt: now}))
-	require.NoError(t, store.RecordSessionTouch(ctx, tmp, "session-a", now.Add(-30*time.Minute)))
+	require.NoError(t, setScheduleState(ctx, store, impl.resolvedMemoryDir, &ScheduleState{LastConsolidatedAt: now.Add(-2 * time.Hour), NextCheckAt: now}))
+	require.NoError(t, store.AddToSet(ctx, touchSetKey(impl.resolvedMemoryDir), "session-a", now.Add(-30*time.Minute), time.Hour))
 
 	_, err = impl.AfterAgent(ctx, &adk.TypedChatModelAgentState[*schema.Message]{})
 	require.NoError(t, err)
@@ -239,26 +263,15 @@ func TestMiddleware_AfterAgent_FirstEligibleTouchCanTriggerImmediately(t *testin
 	ctx := context.Background()
 	tmp := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte(""), 0o644))
-	store := NewLocalStore()
+	store := NewLocalKVStore()
 	model := &dreamModel{}
-	mw, err := New(ctx, &Config[*schema.Message]{
-		MemoryDirectory: tmp,
-		MemoryBackend:   automemory.NewLocalBackend(),
-		Model:           model,
-		Schedule: &ScheduleConfig{
-			RunInline:         true,
-			Store:             store,
-			MinInterval:       time.Hour,
-			MinTouchedSession: 1,
-			ScanInterval:      time.Minute,
-		},
-	})
+	mw, err := New(ctx, newMiddlewareConfig(t, tmp, automemory.NewLocalBackend(), model, store))
 	require.NoError(t, err)
 	impl, ok := mw.(*middleware[*schema.Message])
 	require.True(t, ok)
 	now := time.Now()
 	impl.now = func() time.Time { return now }
-	require.NoError(t, store.RecordSessionTouch(ctx, tmp, "older-session", now.Add(-2*time.Minute)))
+	require.NoError(t, store.AddToSet(ctx, touchSetKey(impl.resolvedMemoryDir), "older-session", now.Add(-2*time.Minute), time.Hour))
 
 	_, err = impl.AfterAgent(ctx, &adk.TypedChatModelAgentState[*schema.Message]{})
 	require.NoError(t, err)
@@ -268,44 +281,22 @@ func TestMiddleware_AfterAgent_FirstEligibleTouchCanTriggerImmediately(t *testin
 	require.Equal(t, "consolidated", string(raw))
 }
 
-func TestMiddleware_AfterAgent_NilScheduleStateDoesNotPanic(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte(""), 0o644))
-
-	baseStore := NewLocalStore()
-	mw, err := New(ctx, &Config[*schema.Message]{
-		MemoryDirectory: tmp,
-		MemoryBackend:   automemory.NewLocalBackend(),
-		Model:           &dreamModel{},
-		Schedule: &ScheduleConfig{
-			RunInline:         true,
-			Store:             &nilStateStore{Store: baseStore},
-			MinInterval:       time.Hour,
-			MinTouchedSession: 1,
-			ScanInterval:      time.Minute,
-		},
-	})
-	require.NoError(t, err)
-
-	_, err = mw.(*middleware[*schema.Message]).AfterAgent(ctx, &adk.TypedChatModelAgentState[*schema.Message]{})
-	require.NoError(t, err)
-}
-
 func TestRun_ManualDreamWithoutSchedule(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte(""), 0o644))
 	model := &dreamModel{}
 
-	err := Run(ctx, &Config[*schema.Message]{
-		MemoryDirectory: tmp,
-		MemoryBackend:   automemory.NewLocalBackend(),
-		Model:           model,
-	}, &RunRequest{
+	jobID, err := Run(ctx, &RunConfig[*schema.Message]{
+		BaseConfig: BaseConfig[*schema.Message]{
+			MemoryDirectory: tmp,
+			MemoryBackend:   automemory.NewLocalBackend(),
+			Model:           model,
+		},
 		SessionID: "manual-session",
 	})
 	require.NoError(t, err)
+	require.NotEmpty(t, jobID)
 
 	raw, err := os.ReadFile(filepath.Join(tmp, "dream.md"))
 	require.NoError(t, err)
@@ -322,26 +313,15 @@ func TestIntegration_UserPerspective_AgentMiddlewareAutoDream(t *testing.T) {
 	tmp := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte("- [Existing](existing.md) - old\n"), 0o644))
 
-	store := NewLocalStore()
-	dreamModel := &dreamModel{}
-	mw, err := New(ctx, &Config[*schema.Message]{
-		MemoryDirectory: tmp,
-		MemoryBackend:   automemory.NewLocalBackend(),
-		Model:           dreamModel,
-		Schedule: &ScheduleConfig{
-			RunInline:         true,
-			Store:             store,
-			MinInterval:       time.Hour,
-			MinTouchedSession: 1,
-			ScanInterval:      time.Minute,
-		},
-	})
+	store := NewLocalKVStore()
+	dm := &dreamModel{}
+	mw, err := New(ctx, newMiddlewareConfig(t, tmp, automemory.NewLocalBackend(), dm, store))
 	require.NoError(t, err)
 	impl, ok := mw.(*middleware[*schema.Message])
 	require.True(t, ok)
 	now := time.Now()
 	impl.now = func() time.Time { return now }
-	require.NoError(t, store.RecordSessionTouch(ctx, tmp, "older-session", now.Add(-3*time.Minute)))
+	require.NoError(t, store.AddToSet(ctx, touchSetKey(impl.resolvedMemoryDir), "older-session", now.Add(-3*time.Minute), time.Hour))
 
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:        "main_agent",
@@ -369,21 +349,613 @@ func TestIntegration_UserPerspective_AgentMiddlewareAutoDream(t *testing.T) {
 	require.Contains(t, string(index), "dream.md")
 }
 
-func TestIntegration_UserPerspective_RunFallsBackToConfigSessionIDWithoutRequest(t *testing.T) {
+func TestIntegration_UserPerspective_RunUsesConfigSessionID(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte(""), 0o644))
 
 	model := &dreamModel{}
-	err := Run(ctx, &Config[*schema.Message]{
-		MemoryDirectory: tmp,
-		MemoryBackend:   automemory.NewLocalBackend(),
-		Model:           model,
-		SessionID:       "fallback-session",
-	}, nil)
+	jobID, err := Run(ctx, &RunConfig[*schema.Message]{
+		BaseConfig: BaseConfig[*schema.Message]{
+			MemoryDirectory: tmp,
+			MemoryBackend:   automemory.NewLocalBackend(),
+			Model:           model,
+		},
+		SessionID: "fallback-session",
+	})
 	require.NoError(t, err)
+	require.NotEmpty(t, jobID)
 
 	raw, err := os.ReadFile(filepath.Join(tmp, "dream.md"))
 	require.NoError(t, err)
 	require.Equal(t, "consolidated", string(raw))
+}
+
+func TestMiddleware_AfterAgent_PrunesTouchesAfterSuccess(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte(""), 0o644))
+	store := NewLocalKVStore()
+	mw, err := New(ctx, newMiddlewareConfig(t, tmp, automemory.NewLocalBackend(), &dreamModel{}, store))
+	require.NoError(t, err)
+	impl := mw.(*middleware[*schema.Message])
+	now := time.Now()
+	impl.now = func() time.Time { return now }
+	require.NoError(t, store.AddToSet(ctx, touchSetKey(impl.resolvedMemoryDir), "older-session", now.Add(-3*time.Minute), time.Hour))
+
+	_, err = impl.AfterAgent(ctx, &adk.TypedChatModelAgentState[*schema.Message]{})
+	require.NoError(t, err)
+
+	// After a successful run, touches at or before LastConsolidatedAt are dropped.
+	remaining, err := store.ListSet(ctx, touchSetKey(impl.resolvedMemoryDir), time.Time{})
+	require.NoError(t, err)
+	require.Empty(t, remaining)
+}
+
+func TestMiddleware_AfterAgent_AdvancesWindowAfterMaxFailures(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte(""), 0o644))
+	store := NewLocalKVStore()
+	cfg := newMiddlewareConfig(t, tmp, automemory.NewLocalBackend(), &failingDreamModel{}, store)
+	cfg.MaxConsecutiveFailures = 2
+	mw, err := New(ctx, cfg)
+	require.NoError(t, err)
+	impl := mw.(*middleware[*schema.Message])
+	now := time.Now()
+	impl.now = func() time.Time { return now }
+	require.NoError(t, store.AddToSet(ctx, touchSetKey(impl.resolvedMemoryDir), "session-a", now.Add(-3*time.Minute), time.Hour))
+
+	// First failure: window not yet advanced, failure counted.
+	_, err = impl.AfterAgent(ctx, &adk.TypedChatModelAgentState[*schema.Message]{})
+	require.NoError(t, err)
+	st, err := getScheduleState(ctx, store, impl.resolvedMemoryDir)
+	require.NoError(t, err)
+	require.NotNil(t, st)
+	require.Equal(t, 1, st.ConsecutiveFailures)
+	require.True(t, st.LastConsolidatedAt.IsZero())
+
+	// Allow the next check to fire and retry.
+	require.NoError(t, setScheduleState(ctx, store, impl.resolvedMemoryDir, &ScheduleState{ConsecutiveFailures: 1, NextCheckAt: now}))
+
+	// Second failure reaches MaxConsecutiveFailures: window advances and counter resets.
+	_, err = impl.AfterAgent(ctx, &adk.TypedChatModelAgentState[*schema.Message]{})
+	require.NoError(t, err)
+	st, err = getScheduleState(ctx, store, impl.resolvedMemoryDir)
+	require.NoError(t, err)
+	require.NotNil(t, st)
+	require.Equal(t, 0, st.ConsecutiveFailures)
+	require.True(t, st.LastConsolidatedAt.Equal(now))
+}
+
+func TestRun_InputDirUnchangedAndOutputPopulated(t *testing.T) {
+	ctx := context.Background()
+	input := t.TempDir()
+	output := t.TempDir()
+	staging := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(input, "MEMORY.md"), []byte("- [Existing](existing.md) - old\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(input, "existing.md"), []byte("original"), 0o644))
+
+	store := NewLocalKVStore()
+	jobID, err := Run(ctx, &RunConfig[*schema.Message]{
+		BaseConfig: BaseConfig[*schema.Message]{
+			MemoryDirectory:  input,
+			OutputDirectory:  output,
+			StagingDirectory: staging,
+			MemoryBackend:    automemory.NewLocalBackend(),
+			Model:            &dreamModel{},
+			Store:            store,
+		},
+		SessionID: "s1",
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, jobID)
+
+	// Input directory is untouched.
+	existing, err := os.ReadFile(filepath.Join(input, "existing.md"))
+	require.NoError(t, err)
+	require.Equal(t, "original", string(existing))
+	_, err = os.Stat(filepath.Join(input, "dream.md"))
+	require.True(t, os.IsNotExist(err), "input dir must not gain consolidated files")
+
+	// Output directory has the consolidated result plus the seeded copy.
+	consolidated, err := os.ReadFile(filepath.Join(output, "dream.md"))
+	require.NoError(t, err)
+	require.Equal(t, "consolidated", string(consolidated))
+	seeded, err := os.ReadFile(filepath.Join(output, "existing.md"))
+	require.NoError(t, err)
+	require.Equal(t, "original", string(seeded))
+
+	// Job reached completed and is queryable.
+	job, err := GetDreamStatus(ctx, store, jobID)
+	require.NoError(t, err)
+	require.NotNil(t, job)
+	require.Equal(t, StatusCompleted, job.Status)
+	require.Equal(t, input, job.InputDir)
+	require.Equal(t, output, job.OutputDir)
+}
+
+func TestRun_FailedJobStatus(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte(""), 0o644))
+	store := NewLocalKVStore()
+
+	jobID, err := Run(ctx, &RunConfig[*schema.Message]{
+		BaseConfig: BaseConfig[*schema.Message]{
+			MemoryDirectory:  tmp,
+			StagingDirectory: t.TempDir(),
+			MemoryBackend:    automemory.NewLocalBackend(),
+			Model:            &failingDreamModel{},
+			Store:            store,
+		},
+		SessionID: "s1",
+	})
+	require.Error(t, err)
+	require.NotEmpty(t, jobID)
+
+	job, err := GetDreamStatus(ctx, store, jobID)
+	require.NoError(t, err)
+	require.NotNil(t, job)
+	require.Equal(t, StatusFailed, job.Status)
+	require.NotEmpty(t, job.ErrMsg)
+}
+
+func TestCancelDream_TerminatesRunningJobStatus(t *testing.T) {
+	ctx := context.Background()
+	store := NewLocalKVStore()
+	job := &Job{ID: "drm_test", Status: StatusRunning, CreatedAt: time.Now()}
+	require.NoError(t, setJob(ctx, store, job, time.Hour))
+
+	require.NoError(t, CancelDream(ctx, store, "drm_test"))
+
+	got, err := GetDreamStatus(ctx, store, "drm_test")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, StatusCanceled, got.Status)
+	require.False(t, got.EndedAt.IsZero())
+
+	// Canceling a terminal job is a no-op.
+	require.NoError(t, CancelDream(ctx, store, "drm_test"))
+}
+
+func TestLocalKVStore_SetOps(t *testing.T) {
+	ctx := context.Background()
+	store := NewLocalKVStore()
+	base := time.Now()
+	require.NoError(t, store.AddToSet(ctx, "k", "a", base.Add(-10*time.Minute), time.Hour))
+	require.NoError(t, store.AddToSet(ctx, "k", "b", base.Add(-1*time.Minute), time.Hour))
+
+	all, err := store.ListSet(ctx, "k", time.Time{})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"a", "b"}, all)
+
+	recent, err := store.ListSet(ctx, "k", base.Add(-5*time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, []string{"b"}, recent)
+
+	require.NoError(t, store.PruneSet(ctx, "k", base.Add(-5*time.Minute)))
+	left, err := store.ListSet(ctx, "k", time.Time{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"b"}, left)
+}
+
+func TestNew_WarnsOnLocalStoreDefault(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	var mu sync.Mutex
+	var warnings []error
+	cfg := &MiddlewareConfig[*schema.Message]{}
+	cfg.MemoryDirectory = tmp
+	cfg.MemoryBackend = automemory.NewLocalBackend()
+	cfg.Model = &dreamModel{}
+	cfg.SessionID = "s1" // isolate the store warning from the count-gate warning
+	cfg.OnError = func(_ context.Context, stage ErrorStage, err error) {
+		if stage == OnErrorStageInit {
+			mu.Lock()
+			warnings = append(warnings, err)
+			mu.Unlock()
+		}
+	}
+	_, err := New(ctx, cfg)
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, warnings, 1)
+	require.ErrorIs(t, warnings[0], errLocalKVStoreSingleProcess)
+}
+
+func TestNew_WarnsWhenCountGateLacksSessionID(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	var mu sync.Mutex
+	var gotCountGate bool
+	cfg := &MiddlewareConfig[*schema.Message]{MinTouchedSession: 5}
+	cfg.MemoryDirectory = tmp
+	cfg.MemoryBackend = automemory.NewLocalBackend()
+	cfg.Model = &dreamModel{}
+	cfg.Store = NewLocalKVStore() // avoid the unrelated store warning
+	// SessionID intentionally empty.
+	cfg.OnError = func(_ context.Context, _ ErrorStage, err error) {
+		if err == errCountGateNeedsSessionID {
+			mu.Lock()
+			gotCountGate = true
+			mu.Unlock()
+		}
+	}
+	_, err := New(ctx, cfg)
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	require.True(t, gotCountGate, "expected count-gate warning when MinTouchedSession>1 and SessionID empty")
+}
+
+func TestNew_NoCountGateWarningWhenSatisfiable(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	var mu sync.Mutex
+	var gotCountGate bool
+	record := func(_ context.Context, _ ErrorStage, err error) {
+		if err == errCountGateNeedsSessionID {
+			mu.Lock()
+			gotCountGate = true
+			mu.Unlock()
+		}
+	}
+
+	// Case 1: SessionID set with the count gate active -> no warning.
+	cfg := &MiddlewareConfig[*schema.Message]{MinTouchedSession: 5}
+	cfg.MemoryDirectory = tmp
+	cfg.MemoryBackend = automemory.NewLocalBackend()
+	cfg.Model = &dreamModel{}
+	cfg.Store = NewLocalKVStore()
+	cfg.SessionID = "s1"
+	cfg.OnError = record
+	_, err := New(ctx, cfg)
+	require.NoError(t, err)
+
+	// Case 2: count gate disabled (MinTouchedSession=1), no SessionID -> no warning.
+	cfg2 := &MiddlewareConfig[*schema.Message]{MinTouchedSession: 1}
+	cfg2.MemoryDirectory = tmp
+	cfg2.MemoryBackend = automemory.NewLocalBackend()
+	cfg2.Model = &dreamModel{}
+	cfg2.Store = NewLocalKVStore()
+	cfg2.OnError = record
+	_, err = New(ctx, cfg2)
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.False(t, gotCountGate, "count-gate warning should not fire when the gate is satisfiable or disabled")
+}
+
+// recordingShell captures the commands it is asked to execute so cleanup behavior
+// can be asserted without touching the real filesystem.
+type recordingShell struct {
+	mu       sync.Mutex
+	commands []string
+}
+
+func (s *recordingShell) Execute(_ context.Context, req *adkfs.ExecuteRequest) (*adkfs.ExecuteResponse, error) {
+	s.mu.Lock()
+	s.commands = append(s.commands, req.Command)
+	s.mu.Unlock()
+	code := 0
+	return &adkfs.ExecuteResponse{ExitCode: &code}, nil
+}
+
+func (s *recordingShell) snapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.commands...)
+}
+
+func TestRun_ShellCleansUpStagingAfterPromote(t *testing.T) {
+	ctx := context.Background()
+	input := t.TempDir()
+	output := t.TempDir()
+	staging := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(input, "MEMORY.md"), []byte(""), 0o644))
+	shell := &recordingShell{}
+
+	jobID, err := Run(ctx, &RunConfig[*schema.Message]{
+		BaseConfig: BaseConfig[*schema.Message]{
+			MemoryDirectory:  input,
+			OutputDirectory:  output,
+			StagingDirectory: staging,
+			MemoryBackend:    automemory.NewLocalBackend(),
+			Model:            &dreamModel{},
+			Shell:            shell,
+			Store:            NewLocalKVStore(),
+		},
+		SessionID: "s1",
+	})
+	require.NoError(t, err)
+
+	cmds := shell.snapshot()
+	require.Len(t, cmds, 1)
+	require.Contains(t, cmds[0], "rm -rf")
+	require.Contains(t, cmds[0], filepath.Join(staging, jobID))
+}
+
+// backendWithShell embeds a Backend and a Shell in one struct, mirroring a
+// sandbox/filesystem implementation that satisfies both interfaces. It lets the test
+// verify the Shell is auto-derived from MemoryBackend without configuring it twice.
+type backendWithShell struct {
+	automemory.Backend
+	shell *recordingShell
+}
+
+func (b *backendWithShell) Execute(ctx context.Context, req *adkfs.ExecuteRequest) (*adkfs.ExecuteResponse, error) {
+	return b.shell.Execute(ctx, req)
+}
+
+func TestRun_ShellAutoDerivedFromBackend(t *testing.T) {
+	ctx := context.Background()
+	input := t.TempDir()
+	output := t.TempDir()
+	staging := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(input, "MEMORY.md"), []byte(""), 0o644))
+	shell := &recordingShell{}
+	backend := &backendWithShell{Backend: automemory.NewLocalBackend(), shell: shell}
+
+	// Config.Shell is intentionally left nil; the Shell must be derived from the
+	// MemoryBackend because it also implements filesystem.Shell.
+	jobID, err := Run(ctx, &RunConfig[*schema.Message]{
+		BaseConfig: BaseConfig[*schema.Message]{
+			MemoryDirectory:  input,
+			OutputDirectory:  output,
+			StagingDirectory: staging,
+			MemoryBackend:    backend,
+			Model:            &dreamModel{},
+			Store:            NewLocalKVStore(),
+		},
+		SessionID: "s1",
+	})
+	require.NoError(t, err)
+
+	cmds := shell.snapshot()
+	require.Len(t, cmds, 1)
+	require.Contains(t, cmds[0], "rm -rf")
+	require.Contains(t, cmds[0], filepath.Join(staging, jobID))
+}
+
+func TestRun_NoShellLeavesStagingInPlace(t *testing.T) {
+	ctx := context.Background()
+	input := t.TempDir()
+	output := t.TempDir()
+	staging := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(input, "MEMORY.md"), []byte(""), 0o644))
+
+	jobID, err := Run(ctx, &RunConfig[*schema.Message]{
+		BaseConfig: BaseConfig[*schema.Message]{
+			MemoryDirectory:  input,
+			OutputDirectory:  output,
+			StagingDirectory: staging,
+			MemoryBackend:    automemory.NewLocalBackend(),
+			Model:            &dreamModel{},
+			Store:            NewLocalKVStore(),
+		},
+		SessionID: "s1",
+	})
+	require.NoError(t, err)
+
+	// Without a Shell, the staging directory and its consolidated output remain.
+	staged, err := os.ReadFile(filepath.Join(staging, jobID, "dream.md"))
+	require.NoError(t, err)
+	require.Equal(t, "consolidated", string(staged))
+}
+
+func TestRun_InPlacePromoteWarns(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte(""), 0o644))
+
+	var mu sync.Mutex
+	var promoteWarns []error
+	_, err := Run(ctx, &RunConfig[*schema.Message]{
+		BaseConfig: BaseConfig[*schema.Message]{
+			MemoryDirectory:  tmp, // OutputDirectory defaults to MemoryDirectory -> in place
+			StagingDirectory: t.TempDir(),
+			MemoryBackend:    automemory.NewLocalBackend(),
+			Model:            &dreamModel{},
+			OnError: func(_ context.Context, stage ErrorStage, err error) {
+				if stage == OnErrorStagePromote {
+					mu.Lock()
+					promoteWarns = append(promoteWarns, err)
+					mu.Unlock()
+				}
+			},
+			Store: NewLocalKVStore(),
+		},
+		SessionID: "s1",
+	})
+	require.NoError(t, err)
+
+	// The consolidated result lands in the source directory.
+	raw, err := os.ReadFile(filepath.Join(tmp, "dream.md"))
+	require.NoError(t, err)
+	require.Equal(t, "consolidated", string(raw))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, promoteWarns, 1)
+	require.ErrorIs(t, promoteWarns[0], errPromoteInPlaceBestEffort)
+}
+
+func TestRun_ReturnsEmptyWhenRunLockHeld(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte(""), 0o644))
+	store := NewLocalKVStore()
+
+	resolved, err := ainternal.ResolveMemoryDir(tmp)
+	require.NoError(t, err)
+	// Pre-acquire the run lock another runner would hold.
+	_, ok, err := store.AcquireLock(ctx, runLockKey(resolved), time.Hour)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	jobID, err := Run(ctx, &RunConfig[*schema.Message]{
+		BaseConfig: BaseConfig[*schema.Message]{
+			MemoryDirectory:  tmp,
+			StagingDirectory: t.TempDir(),
+			MemoryBackend:    automemory.NewLocalBackend(),
+			Model:            &dreamModel{},
+			Store:            store,
+		},
+		SessionID: "s1",
+	})
+	require.NoError(t, err)
+	require.Empty(t, jobID, "Run must not run while the run lock is held")
+
+	// The dream did not execute, so no consolidated file was produced.
+	_, statErr := os.Stat(filepath.Join(tmp, "dream.md"))
+	require.True(t, os.IsNotExist(statErr))
+}
+
+func TestGetDreamStatus_UnknownJobReturnsNil(t *testing.T) {
+	ctx := context.Background()
+	store := NewLocalKVStore()
+	job, err := GetDreamStatus(ctx, store, "drm_missing")
+	require.NoError(t, err)
+	require.Nil(t, job)
+}
+
+func TestCancelDream_UnknownJobErrors(t *testing.T) {
+	ctx := context.Background()
+	store := NewLocalKVStore()
+	err := CancelDream(ctx, store, "drm_missing")
+	require.Error(t, err)
+}
+
+func TestLifecycle_NilStoreGuards(t *testing.T) {
+	ctx := context.Background()
+	_, err := GetDreamStatus(ctx, nil, "drm_x")
+	require.Error(t, err)
+	require.Error(t, CancelDream(ctx, nil, "drm_x"))
+}
+
+func TestCancelDream_AbortsRunningJobBeforeCompletion(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "MEMORY.md"), []byte(""), 0o644))
+	store := NewLocalKVStore()
+
+	// gateModel blocks on the first generation until released, giving the test time
+	// to cancel an in-flight run; the cancel is observed via the run context.
+	gm := &gateModel{released: make(chan struct{})}
+
+	cfg := &RunConfig[*schema.Message]{
+		BaseConfig: BaseConfig[*schema.Message]{
+			MemoryDirectory:  tmp,
+			StagingDirectory: t.TempDir(),
+			MemoryBackend:    automemory.NewLocalBackend(),
+			Model:            gm,
+			Store:            store,
+		},
+		SessionID: "s1",
+	}
+
+	type result struct {
+		jobID string
+		err   error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		jobID, err := Run(ctx, cfg)
+		resCh <- result{jobID: jobID, err: err}
+	}()
+
+	// Wait until the run is in progress, then find its job id from the store and cancel.
+	jobID := waitForRunningJob(t, ctx, store)
+	require.NoError(t, CancelDream(ctx, store, jobID))
+	close(gm.released)
+
+	res := <-resCh
+	require.Error(t, res.err)
+
+	job, err := GetDreamStatus(ctx, store, jobID)
+	require.NoError(t, err)
+	require.NotNil(t, job)
+	require.Equal(t, StatusCanceled, job.Status)
+
+	// A canceled run must not promote a consolidated result.
+	_, statErr := os.Stat(filepath.Join(tmp, "dream.md"))
+	require.True(t, os.IsNotExist(statErr))
+}
+
+// gateModel blocks the first Generate call until released is closed, then drives a
+// normal consolidation. It lets a test observe and cancel a running dream.
+type gateModel struct {
+	released chan struct{}
+	calls    int32
+}
+
+func (m *gateModel) Generate(ctx context.Context, input []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+	if atomic.AddInt32(&m.calls, 1) == 1 {
+		select {
+		case <-m.released:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return schema.AssistantMessage("dream", []schema.ToolCall{
+			{ID: "1", Function: schema.FunctionCall{Name: "write_file", Arguments: `{"file_path":"dream.md","content":"consolidated"}`}},
+		}), nil
+	}
+	return schema.AssistantMessage("dream complete", nil), nil
+}
+
+func (m *gateModel) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	panic("not implemented")
+}
+
+func (m *gateModel) WithTools([]*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	return m, nil
+}
+
+func waitForRunningJob(t *testing.T, ctx context.Context, store KVStore) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if id := scanForRunningJob(ctx, store); id != "" {
+			return id
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("no running dream job appeared")
+	return ""
+}
+
+// scanForRunningJob looks up the running job by probing the local store's job keys.
+func scanForRunningJob(ctx context.Context, store KVStore) string {
+	ls, ok := store.(*localKVStore)
+	if !ok {
+		return ""
+	}
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for key := range ls.kv {
+		if !strings.HasPrefix(key, "dream::job::") {
+			continue
+		}
+		id := strings.TrimPrefix(key, "dream::job::")
+		if job, _ := getJobLocked(ls, id); job != nil && job.Status == StatusRunning {
+			return id
+		}
+	}
+	return ""
+}
+
+// getJobLocked reads a job from an already-locked localKVStore.
+func getJobLocked(ls *localKVStore, jobID string) (*Job, error) {
+	v, ok := ls.kv[jobKey(jobID)]
+	if !ok {
+		return nil, nil
+	}
+	var job Job
+	if err := json.Unmarshal(v.value, &job); err != nil {
+		return nil, err
+	}
+	return &job, nil
 }
